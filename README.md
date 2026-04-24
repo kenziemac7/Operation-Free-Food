@@ -1,35 +1,56 @@
-# 🤘 Welcome to Stagehand!
+# free-food-sf
 
-Hey! This is a project built with [Stagehand](https://github.com/browserbase/stagehand).
+A browser agent that scrapes [Luma SF](https://lu.ma/sf) and [Eventbrite](https://www.eventbrite.com/d/ca--san-francisco/food-drink/) for upcoming San Francisco events, then ranks them by likelihood of free food and drinks.
 
-You can build your own web agent using: `npx create-browser-app`!
+Built with [Stagehand](https://github.com/browserbase/stagehand) and [Browserbase](https://www.browserbase.com/).
 
-## Setting the Stage
+## How it works
 
-Stagehand is an SDK for automating browsers. It's built on top of [Playwright](https://playwright.dev/) and provides a higher-level API for better debugging and AI fail-safes.
+1. Navigates to Luma SF and extracts all visible events in one pass
+2. For high-likelihood events (≥50%), clicks through to each event page for detailed extraction
+3. Scrapes the top Eventbrite food & drink listings individually
+4. Scores every event 0–100 based on how likely attendees are to get free food or drinks
+5. Prints results ranked by score
 
-## Curtain Call
+**Scoring guide:**
+- **90–100** — explicitly mentions free food, drinks, snacks, wine, pizza, etc.
+- **70–89** — tech/startup event, product launch, demo night, hackathon
+- **50–69** — networking, mixer, happy hour, after-party
+- **30–49** — community event, panel, workshop
+- **0–29** — job fair, concert, lecture, yoga class (no food expected)
 
-Get ready for a show-stopping development experience. Just run:
+## Setup
+
+1. Copy `.env.example` to `.env` and fill in your API keys:
+
+```bash
+cp .env.example .env
+```
+
+Required keys:
+- `BROWSERBASE_API_KEY` — from [Browserbase](https://www.browserbase.com/)
+- `BROWSERBASE_PROJECT_ID` — your Browserbase project ID
+- `ANTHROPIC_API_KEY` — used by Stagehand for AI extraction
+
+2. Install dependencies:
+
+```bash
+npm install
+```
+
+## Usage
 
 ```bash
 npm start
 ```
 
-## What's Next?
-
-### Add your API keys
-
-Required API keys/environment variables are in the `.env.example` file. Copy it to `.env` and add your API keys.
-
-```bash
-cp .env.example .env && nano .env # Add your API keys to .env
+Output example:
 ```
+🍕 SF FREE FOOD EVENTS — RANKED BY LIKELIHOOD:
 
-### Custom .cursorrules
-
-We have custom .cursorrules for this project. It'll help quite a bit with writing Stagehand easily.
-
-### Run on Local
-
-To run on a local browser, add your API keys to .env and change `env: "LOCAL"` to `env: "BROWSERBASE"` in [stagehand.config.ts](stagehand.config.ts).
+1. [ 95%] OpenAI Demo Night
+        🕐 Thursday Apr 24 · 6:00 PM · South Park, SF
+        🍽️  Free food and drinks provided
+        💭 Product launch events at this venue always include catered food and an open bar.
+        🔗 https://lu.ma/...
+```
