@@ -1,24 +1,4 @@
 {
   "name": "free-food-sf",
-  "config": {
-    "parametersSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object",
-      "properties": {
-        "anthropicApiKey": {
-          "type": "string"
-        },
-        "resendApiKey": {
-          "type": "string"
-        },
-        "resendToEmail": {
-          "type": "string"
-        },
-        "resendFromEmail": {
-          "type": "string"
-        }
-      },
-      "additionalProperties": false
-    }
-  }
+  "config": {}
 }

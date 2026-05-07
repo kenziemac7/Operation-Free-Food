@@ -1,26 +1,25 @@
+import { defineFn } from "@browserbasehq/sdk-functions";
 import { Stagehand } from "@browserbasehq/stagehand";
-import { z } from "zod";
+import { Resend } from "resend";
+import { z } from "zod/v3";
 
-const stagehand = new Stagehand({
-  env: "BROWSERBASE",
-  model: "anthropic/claude-sonnet-4-6",
-});
+type Params = {
+  recipient?: string;       // override RESEND_TO_EMAIL env var
+  threshold?: number;       // min likelihood %, default 80
+  apiKey?: string;          // Browserbase API key (use when env var not set)
+  anthropicApiKey?: string; // Anthropic API key (use when env var not set)
+  resendApiKey?: string;    // Resend API key (use when env var not set)
+};
 
-await stagehand.init();
-const page = stagehand.context.pages()[0];
-
-interface ScoredEvent {
+type ScoredEvent = {
   name: string;
   timeAndLocation: string;
   likelihood: number;
   reasoning: string;
   foodAndDrinks: string;
   url: string;
-}
+};
 
-const results: ScoredEvent[] = [];
-
-// Single extraction that scores all events on a listing page at once
 const scoredListingSchema = z.object({
   events: z.array(
     z.object({
@@ -31,6 +30,14 @@ const scoredListingSchema = z.object({
       foodAndDrinks: z.string(),
     }),
   ),
+});
+
+const detailSchema = z.object({
+  name: z.string(),
+  timeAndLocation: z.string(),
+  likelihood: z.number().min(0).max(100),
+  reasoning: z.string(),
+  foodAndDrinks: z.string(),
 });
 
 const LISTING_PROMPT = `Extract all event cards from this page. For each, score the likelihood (0-100) that attendees will get free food or drinks:
@@ -44,15 +51,6 @@ const LISTING_PROMPT = `Extract all event cards from this page. For each, score 
 
 For each event return: name, time, likelihood (int), reasoning (1 sentence), foodAndDrinks (what's offered or expected, empty string if nothing).`;
 
-// Score a single event page in detail
-const detailSchema = z.object({
-  name: z.string(),
-  timeAndLocation: z.string(),
-  likelihood: z.number().min(0).max(100),
-  reasoning: z.string(),
-  foodAndDrinks: z.string(),
-});
-
 const DETAIL_PROMPT = `Analyze this event page and estimate the likelihood (0-100) that attendees get free food or drinks.
 
 90-100 → explicitly offers free food/drinks to attendees
@@ -63,89 +61,184 @@ const DETAIL_PROMPT = `Analyze this event page and estimate the likelihood (0-10
 
 Extract: name, timeAndLocation (date + time + venue), likelihood (int), reasoning (1 sentence), foodAndDrinks (what's offered or empty string).`;
 
-try {
-  // ---- Luma SF ----
-  const LUMA_URL = "https://lu.ma/sf";
-  await page.goto(LUMA_URL);
-  await page.waitForLoadState("networkidle");
-  await page.waitForTimeout(3000);
+defineFn("free-food-sf", async (ctx, rawParams) => {
+  const params = (rawParams ?? {}) as Params;
+  const recipient = params.recipient ?? process.env["RESEND_TO_EMAIL"] ?? "";
+  const threshold = params.threshold ?? 80;
+  const bbApiKey = params.apiKey ?? process.env["BROWSERBASE_API_KEY"];
+  const anthropicApiKey = params.anthropicApiKey ?? process.env["ANTHROPIC_API_KEY"];
+  const resendApiKey = params.resendApiKey ?? process.env["RESEND_API_KEY"];
 
-  // Score all events in one pass from the listing
-  const lumaListing = await stagehand.extract(LISTING_PROMPT, scoredListingSchema);
+  console.log(`Starting free-food-sf, session: ${ctx.session.id}, threshold: ${threshold}%`);
 
-  // For high-likelihood events, click through for full details + real URL
-  for (const event of lumaListing.events) {
-    if (event.likelihood < 30) continue;
+  const stagehand = new Stagehand({
+    env: "BROWSERBASE",
+    browserbaseSessionID: ctx.session.id,
+    apiKey: bbApiKey,
+    model: {
+      modelName: "anthropic/claude-sonnet-4-6",
+      apiKey: anthropicApiKey,
+    },
+    verbose: 1,
+  });
 
-    if (event.likelihood >= 50) {
-      try {
-        await stagehand.act(`click the "${event.name}" event`);
-        await page.waitForTimeout(2500);
-        const url = page.url();
+  await stagehand.init();
+  const page = stagehand.context.pages()[0]!;
 
-        const detail = await stagehand.extract(DETAIL_PROMPT, detailSchema);
-        results.push({ ...detail, url });
+  const results: ScoredEvent[] = [];
 
-        await page.goto(LUMA_URL);
-        await page.waitForLoadState("networkidle");
-        await page.waitForTimeout(1500);
-        continue;
-      } catch { /* fall through to listing data */ }
+  try {
+    // ---- Luma SF ----
+    const LUMA_URL = "https://lu.ma/sf";
+    await page.goto(LUMA_URL);
+    await page.waitForLoadState("networkidle");
+    await page.waitForTimeout(3000);
+
+    const lumaListing = await stagehand.extract(LISTING_PROMPT, scoredListingSchema);
+
+    for (const event of lumaListing.events) {
+      if (event.likelihood < 30) continue;
+
+      if (event.likelihood >= 50) {
+        try {
+          await stagehand.act(`click the "${event.name}" event`);
+          await page.waitForTimeout(2500);
+          const url = page.url();
+
+          const detail = await stagehand.extract(DETAIL_PROMPT, detailSchema);
+          results.push({ ...detail, url });
+
+          await page.goto(LUMA_URL);
+          await page.waitForLoadState("networkidle");
+          await page.waitForTimeout(1500);
+          continue;
+        } catch { /* fall through to listing data */ }
+      }
+
+      results.push({
+        name: event.name,
+        timeAndLocation: event.time,
+        likelihood: event.likelihood,
+        reasoning: event.reasoning,
+        foodAndDrinks: event.foodAndDrinks,
+        url: LUMA_URL,
+      });
     }
 
-    // Use listing-level data for 30-49% events (not worth a full page visit)
-    results.push({
-      name: event.name,
-      timeAndLocation: event.time,
-      likelihood: event.likelihood,
-      reasoning: event.reasoning,
-      foodAndDrinks: event.foodAndDrinks,
-      url: LUMA_URL,
+    // ---- Eventbrite food & drink ----
+    await page.goto("https://www.eventbrite.com/d/ca--san-francisco/food-drink/");
+    await page.waitForLoadState("networkidle");
+    await page.waitForTimeout(3000);
+
+    const ebUrls: string[] = await page.evaluate(() =>
+      [...new Set(
+        Array.from(document.querySelectorAll("a[href]"))
+          .map((a) => (a as HTMLAnchorElement).href)
+          .filter((h) => h.includes("eventbrite.com/e/")),
+      )],
+    );
+
+    for (const url of ebUrls.slice(0, 8)) {
+      try {
+        await page.goto(url);
+        await page.waitForLoadState("networkidle");
+        const detail = await stagehand.extract(DETAIL_PROMPT, detailSchema);
+        if (detail.likelihood >= 30) {
+          results.push({ ...detail, url });
+        }
+      } catch { /* skip */ }
+    }
+  } catch (e) {
+    console.error("Scraping stopped early:", e instanceof Error ? e.message : String(e));
+  } finally {
+    results.sort((a, b) => b.likelihood - a.likelihood);
+    try { await stagehand.close(); } catch { /* ignore */ }
+  }
+
+  const topEvents = results.filter((e) => e.likelihood >= threshold);
+  console.log(`Found ${results.length} events total, ${topEvents.length} at or above ${threshold}%`);
+
+  if (topEvents.length > 0 && recipient) {
+    const resend = new Resend(resendApiKey);
+    const from = process.env["RESEND_FROM_EMAIL"] ?? "Free Food SF <onboarding@resend.dev>";
+    const dateLabel = new Date().toLocaleDateString("en-US", {
+      weekday: "long",
+      month: "short",
+      day: "numeric",
     });
-  }
 
-  // ---- Eventbrite food & drink ----
-  await page.goto("https://www.eventbrite.com/d/ca--san-francisco/food-drink/");
-  await page.waitForLoadState("networkidle");
-  await page.waitForTimeout(3000);
-
-  const ebUrls: string[] = await page.evaluate(() =>
-    [...new Set(
-      Array.from(document.querySelectorAll("a[href]"))
-        .map((a) => (a as HTMLAnchorElement).href)
-        .filter((h) => h.includes("eventbrite.com/e/")),
-    )],
-  );
-
-  for (const url of ebUrls.slice(0, 8)) {
-    try {
-      await page.goto(url);
-      await page.waitForLoadState("networkidle");
-      const detail = await stagehand.extract(DETAIL_PROMPT, detailSchema);
-      if (detail.likelihood >= 30) {
-        results.push({ ...detail, url });
-      }
-    } catch { /* skip */ }
-  }
-} catch (e) {
-  console.error("\nScraping stopped early:", e instanceof Error ? e.message : String(e));
-} finally {
-  results.sort((a, b) => b.likelihood - a.likelihood);
-
-  console.log("\n🍕 SF FREE FOOD EVENTS — RANKED BY LIKELIHOOD:\n");
-  if (results.length === 0) {
-    console.log("No events found.");
-  } else {
-    results.forEach((e, i) => {
-      const pct = `${e.likelihood}%`.padStart(4);
-      console.log(`${i + 1}. [${pct}] ${e.name}`);
-      console.log(`        🕐 ${e.timeAndLocation}`);
-      if (e.foodAndDrinks) console.log(`        🍽️  ${e.foodAndDrinks}`);
-      console.log(`        💭 ${e.reasoning}`);
-      console.log(`        🔗 ${e.url}`);
-      console.log();
+    await resend.emails.send({
+      from,
+      to: recipient,
+      subject: `🍕 ${topEvents.length} free food events in SF this week — ${dateLabel}`,
+      html: buildEmail(topEvents, threshold),
     });
+
+    console.log(`Email sent to ${recipient}`);
   }
 
-  try { await stagehand.close(); } catch { /* ignore */ }
+  return {
+    timestamp: new Date().toISOString(),
+    eventsFound: results.length,
+    eventsAboveThreshold: topEvents.length,
+    emailSent: topEvents.length > 0 && Boolean(recipient),
+    events: topEvents,
+  };
+});
+
+function buildEmail(events: ScoredEvent[], threshold: number): string {
+  const rows = events
+    .map(
+      (e) => `
+      <tr>
+        <td style="padding:14px 16px; border-bottom:1px solid #e5e7eb; vertical-align:top;">
+          <div style="font-weight:600; color:#111827;">${e.name}</div>
+          <div style="font-size:13px; color:#6b7280; margin-top:3px;">${e.timeAndLocation}</div>
+          ${e.foodAndDrinks ? `<div style="font-size:13px; color:#059669; margin-top:4px;">🍽 ${e.foodAndDrinks}</div>` : ""}
+          <div style="font-size:12px; color:#9ca3af; margin-top:4px; font-style:italic;">${e.reasoning}</div>
+        </td>
+        <td style="padding:14px 16px; border-bottom:1px solid #e5e7eb; text-align:center; vertical-align:top; white-space:nowrap;">
+          <span style="background:#dcfce7; color:#166534; font-weight:700; font-size:14px; padding:3px 8px; border-radius:9999px;">
+            ${e.likelihood}%
+          </span>
+        </td>
+        <td style="padding:14px 16px; border-bottom:1px solid #e5e7eb; text-align:right; vertical-align:top; white-space:nowrap;">
+          <a href="${e.url}" style="background:#16a34a; color:#fff; text-decoration:none; padding:6px 14px; border-radius:6px; font-size:13px; font-weight:600;">
+            View →
+          </a>
+        </td>
+      </tr>`,
+    )
+    .join("");
+
+  return `
+<!DOCTYPE html>
+<html>
+<body style="margin:0; padding:0; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; background:#f9fafb;">
+  <div style="max-width:640px; margin:40px auto; background:#fff; border-radius:12px; overflow:hidden; box-shadow:0 1px 3px rgba(0,0,0,0.1);">
+
+    <div style="background:#16a34a; padding:28px 32px;">
+      <h1 style="margin:0; color:#fff; font-size:22px;">🍕 Free Food SF</h1>
+      <p style="margin:6px 0 0; color:#bbf7d0; font-size:14px;">
+        ${events.length} event${events.length !== 1 ? "s" : ""} with ≥${threshold}% chance of free food this week
+      </p>
+    </div>
+
+    <table style="width:100%; border-collapse:collapse;">
+      <thead>
+        <tr style="background:#f3f4f6;">
+          <th style="padding:10px 16px; text-align:left; font-size:12px; color:#6b7280; font-weight:600; text-transform:uppercase; letter-spacing:.05em;">Event</th>
+          <th style="padding:10px 16px; text-align:center; font-size:12px; color:#6b7280; font-weight:600; text-transform:uppercase; letter-spacing:.05em;">Odds</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+
+    <div style="padding:20px 32px; background:#f9fafb; text-align:center; font-size:12px; color:#9ca3af;">
+      Powered by Browserbase · Sources: lu.ma/sf, Eventbrite SF
+    </div>
+  </div>
+</body>
+</html>`;
 }

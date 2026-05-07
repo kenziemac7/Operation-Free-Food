@@ -1,16 +1,20 @@
 {
   "name": "free-food-sf",
+  "version": "1.0.0",
   "type": "module",
+  "packageManager": "pnpm@10.33.0",
   "scripts": {
     "build": "tsc",
-    "start": "tsx index.ts"
+    "deploy": "bb functions deploy"
   },
   "dependencies": {
+    "@browserbasehq/sdk-functions": "^1.0.1",
     "@browserbasehq/stagehand": "latest",
-    "dotenv": "^16.4.7"
+    "resend": "^6.9.4",
+    "zod": "^4.3.6"
   },
   "devDependencies": {
-    "tsx": "^4.19.2",
+    "@types/node": "^22.0.0",
     "typescript": "^5.0.0"
   }
 }
